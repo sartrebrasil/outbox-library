@@ -167,9 +167,13 @@ public final class OutboxRelay implements AutoCloseable {
 		}
 	}
 
+	/** Tamanho do lote pedido ao publisher. O broker corta de novo (SQS aceita 10). */
+	private static final int PUBLISH_BATCH = 10;
+
 	/**
-	 * Publica em sequência e interrompe no primeiro erro (02 §4.4) — nunca pula para a
-	 * próxima mensagem do fluxo, é isso que preserva a ordem.
+	 * Publica em lotes e interrompe no primeiro erro (02 §4.4) — nunca marca como publicada uma
+	 * mensagem depois da que falhou, é isso que preserva a ordem. {@code relayBatchSize} continua
+	 * sendo o total publicado no claim, não o tamanho de cada lote.
 	 */
 	private void publishFluxo(Connection connection, Fluxo fluxo) throws SQLException {
 		int published = 0;
@@ -177,43 +181,89 @@ public final class OutboxRelay implements AutoCloseable {
 		// no commit do ciclo, como antes, então o at-least-once não muda. Precisam ser gravadas ANTES do
 		// backoff/quarentena, que atualizam tudo que ainda está PENDING no fluxo.
 		List<UUID> publishedIds = new ArrayList<>();
-		for (PendingMessage message : pendingMessagesOf(connection, fluxo)) {
-			Instant start = Instant.now();
-			Span span = startPublishSpan(fluxo, message);
-			try {
-				resolvePublisher(fluxo.destination()).publish(toEnvelope(message), config.publishTimeout());
-				publishedIds.add(message.id());
-				published++;
-				span.setAttribute("outbox.outcome", "success");
-				metrics.published(fluxo.destination());
-				metrics.publishAttempts(fluxo.destination(), message.attempts() + 1);
-				metrics.endToEndLatency(fluxo.destination(), Duration.between(message.occurredAt(), Instant.now()));
-				metrics.publishDuration(fluxo.destination(), "success", Duration.between(start, Instant.now()));
-				logPublishSuccessOrRecovery(fluxo, message);
-			} catch (PermanentPublishException e) {
-				span.setAttribute("outbox.outcome", "permanent_failure");
-				span.recordException(e);
-				metrics.publishFailure(fluxo.destination(), "permanent");
-				metrics.publishDuration(fluxo.destination(), "permanent_failure", Duration.between(start, Instant.now()));
-				markPublished(connection, publishedIds);
-				quarantine(connection, fluxo, message, e.getMessage());
+		List<PendingMessage> pending = pendingMessagesOf(connection, fluxo);
+		for (int from = 0; from < pending.size(); from += PUBLISH_BATCH) {
+			List<PendingMessage> chunk = pending.subList(from, Math.min(from + PUBLISH_BATCH, pending.size()));
+			int accepted = publishChunk(connection, fluxo, chunk, publishedIds);
+			if (accepted < 0) {
 				return;
-			} catch (Exception e) {
-				span.setAttribute("outbox.outcome", "transient_failure");
-				span.recordException(e);
-				metrics.publishFailure(fluxo.destination(), "transient");
-				metrics.publishDuration(fluxo.destination(), "transient_failure", Duration.between(start, Instant.now()));
-				metrics.retryScheduled(fluxo.destination());
-				markPublished(connection, publishedIds);
-				backoff(connection, fluxo, message, e);
-				return;
-			} finally {
-				span.end();
 			}
+			published += accepted;
 		}
 		markPublished(connection, publishedIds);
 		if (published > 0) {
 			metrics.relayBatchSize(published);
+		}
+	}
+
+	/**
+	 * @return quantas mensagens do lote foram aceitas, ou {@code -1} quando parou numa falha (o prefixo
+	 *         já foi marcado e o fluxo já foi adiado ou quarentenado)
+	 */
+	private int publishChunk(Connection connection, Fluxo fluxo, List<PendingMessage> chunk, List<UUID> publishedIds)
+			throws SQLException {
+		List<OutboxEnvelope> envelopes = new ArrayList<>(chunk.size());
+		List<Span> spans = new ArrayList<>(chunk.size());
+		for (PendingMessage message : chunk) {
+			envelopes.add(toEnvelope(message));
+			spans.add(startPublishSpan(fluxo, message));
+		}
+		Instant start = Instant.now();
+		List<PublishAttempt> attempts;
+		try {
+			attempts = resolvePublisher(fluxo.destination()).publishAll(envelopes, config.publishTimeout());
+		} catch (RuntimeException e) {
+			attempts = List.of(new PublishAttempt(e));
+		}
+		Duration took = Duration.between(start, Instant.now());
+		int accepted = 0;
+		try {
+			for (int i = 0; i < chunk.size(); i++) {
+				PendingMessage message = chunk.get(i);
+				Span span = spans.get(i);
+				if (i >= attempts.size()) {
+					markPublished(connection, publishedIds);
+					backoff(connection, fluxo, message,
+							new IllegalStateException("publicação interrompida sem resultado"));
+					metrics.retryScheduled(fluxo.destination());
+					return -1;
+				}
+				PublishAttempt attempt = attempts.get(i);
+				if (!attempt.succeeded()) {
+					Exception failure = attempt.failure() == null
+							? new IllegalStateException("publicação sem resultado") : attempt.failure();
+					if (failure instanceof PermanentPublishException e) {
+						span.setAttribute("outbox.outcome", "permanent_failure");
+						span.recordException(e);
+						metrics.publishFailure(fluxo.destination(), "permanent");
+						metrics.publishDuration(fluxo.destination(), "permanent_failure", took);
+						markPublished(connection, publishedIds);
+						quarantine(connection, fluxo, message, e.getMessage());
+					} else {
+						span.setAttribute("outbox.outcome", "transient_failure");
+						span.recordException(failure);
+						metrics.publishFailure(fluxo.destination(), "transient");
+						metrics.publishDuration(fluxo.destination(), "transient_failure", took);
+						metrics.retryScheduled(fluxo.destination());
+						markPublished(connection, publishedIds);
+						backoff(connection, fluxo, message, failure);
+					}
+					return -1;
+				}
+				publishedIds.add(message.id());
+				accepted++;
+				span.setAttribute("outbox.outcome", "success");
+				metrics.published(fluxo.destination());
+				metrics.publishAttempts(fluxo.destination(), message.attempts() + 1);
+				metrics.endToEndLatency(fluxo.destination(), Duration.between(message.occurredAt(), Instant.now()));
+				metrics.publishDuration(fluxo.destination(), "success", took);
+				logPublishSuccessOrRecovery(fluxo, message);
+			}
+			return accepted;
+		} finally {
+			for (Span span : spans) {
+				span.end();
+			}
 		}
 	}
 
