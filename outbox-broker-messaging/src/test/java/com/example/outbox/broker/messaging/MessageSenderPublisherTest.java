@@ -2,7 +2,9 @@ package com.example.outbox.broker.messaging;
 
 import com.example.outbox.core.OutboxEnvelope;
 import com.example.outbox.core.PermanentPublishException;
+import com.example.outbox.core.PublishAttempt;
 import com.example.messaging.AccessDeniedException;
+import com.example.messaging.BatchSendResult;
 import com.example.messaging.DestinationNotFoundException;
 import com.example.messaging.MessageSender;
 import com.example.messaging.MessageTooLargeException;
@@ -16,6 +18,7 @@ import org.mockito.ArgumentCaptor;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -87,6 +90,46 @@ class MessageSenderPublisherTest {
 			assertThatThrownBy(() -> publisher.publish(envelope("pedido-1"), Duration.ofSeconds(5)))
 					.isSameAs(falha);
 		}
+	}
+
+	@Test
+	void publishAllDevolveSucessoEFalhaPorIndiceSemUsarSend() {
+		when(sender.sendAll(any())).thenReturn(new BatchSendResult(
+				Map.of(0, new SendResult("a"), 2, new SendResult("c")),
+				Map.of(1, new MessagingException("aws", "timeout", null, false))));
+
+		List<PublishAttempt> attempts = publisher.publishAll(
+				List.of(envelope("pedido-1"), envelope("pedido-1"), envelope("pedido-1")), Duration.ofSeconds(5));
+
+		assertThat(attempts).hasSize(3);
+		assertThat(attempts.get(0).succeeded()).isTrue();
+		assertThat(attempts.get(1).succeeded()).isFalse();
+		assertThat(attempts.get(1).failure()).isInstanceOf(MessagingException.class);
+		assertThat(attempts.get(1).permanent()).isFalse();
+		assertThat(attempts.get(2).succeeded()).isTrue();
+		verify(sender, never()).send(any());
+	}
+
+	@Test
+	void publishAllMensagemGrandeDemaisEhPermanenteNoIndice() {
+		when(sender.sendAll(any())).thenReturn(new BatchSendResult(
+				Map.of(0, new SendResult("a")),
+				Map.of(1, new MessageTooLargeException("aws", "grande", null))));
+
+		List<PublishAttempt> attempts = publisher.publishAll(
+				List.of(envelope("pedido-1"), envelope("pedido-1")), Duration.ofSeconds(5));
+
+		assertThat(attempts.get(1).permanent()).isTrue();
+		assertThat(attempts.get(1).failure()).isInstanceOf(PermanentPublishException.class);
+	}
+
+	@Test
+	void publishAllOrderingKeyInvalidaNaoEnviaOLote() {
+		List<PublishAttempt> attempts = publisher.publishAll(List.of(envelope("pedido 1")), Duration.ofSeconds(5));
+
+		assertThat(attempts).hasSize(1);
+		assertThat(attempts.getFirst().permanent()).isTrue();
+		verify(sender, never()).sendAll(any());
 	}
 
 	private static OutboxEnvelope envelope(String aggregateId) {

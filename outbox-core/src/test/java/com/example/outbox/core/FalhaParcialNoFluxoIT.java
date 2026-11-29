@@ -8,6 +8,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -59,6 +61,35 @@ class FalhaParcialNoFluxoIT extends AbstractPostgresIT {
 		assertThat(column(m2.messageId(), "status")).isEqualTo("DEAD_LETTER");
 		assertThat(column(m3.messageId(), "status")).isEqualTo("PENDING");
 		assertThat(column(m3.messageId(), "available_at = 'infinity' AS x", "x")).isEqualTo("t");
+	}
+
+	@Test
+	void publicaEmLotesDeDezNaOrdemDoFluxo() throws Exception {
+		List<OutboxMessage> messages = new ArrayList<>();
+		for (int i = 0; i < 12; i++) {
+			messages.add(enqueue("E" + i));
+		}
+		List<List<String>> batches = new ArrayList<>();
+		MessagePublisher publisher = new MessagePublisher() {
+			@Override
+			public void publish(OutboxEnvelope envelope, Duration timeout) {
+			}
+
+			@Override
+			public List<PublishAttempt> publishAll(List<OutboxEnvelope> envelopes, Duration timeout) {
+				batches.add(envelopes.stream().map(OutboxEnvelope::eventType).toList());
+				return MessagePublisher.super.publishAll(envelopes, timeout);
+			}
+		};
+
+		runUntil(messages.get(11).messageId(), "status", "PUBLISHED", publisher, Duration.ofSeconds(1));
+
+		assertThat(batches).containsExactly(
+				List.of("E0", "E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9"),
+				List.of("E10", "E11"));
+		for (OutboxMessage message : messages) {
+			assertThat(column(message.messageId(), "status")).isEqualTo("PUBLISHED");
+		}
 	}
 
 	private OutboxMessage enqueue(String eventType) throws Exception {
