@@ -5,6 +5,7 @@ import com.example.outbox.core.PermanentPublishException;
 import com.example.outbox.core.PublishAttempt;
 import com.example.messaging.AccessDeniedException;
 import com.example.messaging.BatchSendResult;
+import com.example.messaging.Capabilities;
 import com.example.messaging.DestinationNotFoundException;
 import com.example.messaging.MessageSender;
 import com.example.messaging.MessageTooLargeException;
@@ -28,6 +29,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -36,6 +38,18 @@ class MessageSenderPublisherTest {
 
 	private final MessageSender sender = mock(MessageSender.class);
 	private final MessageSenderPublisher publisher = new MessageSenderPublisher(sender);
+
+	MessageSenderPublisherTest() {
+		semEntregaOrdenada();
+	}
+
+	private void semEntregaOrdenada() {
+		when(sender.capabilities()).thenReturn(capabilities(false));
+	}
+
+	private static Capabilities capabilities(boolean ordered) {
+		return new Capabilities(256 * 1024, 10, false, Duration.ZERO, false, ordered, ordered, false);
+	}
 
 	@Test
 	void enviaCorpoJsonComAggregateIdComoOrderingKeyEMessageIdComoDeduplicationId() throws Exception {
@@ -130,6 +144,61 @@ class MessageSenderPublisherTest {
 		assertThat(attempts).hasSize(1);
 		assertThat(attempts.getFirst().permanent()).isTrue();
 		verify(sender, never()).sendAll(any());
+	}
+
+	@Test
+	void publishAllEmDestinoOrdenadoEnviaUmaAUmaEParaNaPrimeiraFalha() {
+		when(sender.capabilities()).thenReturn(capabilities(true));
+		when(sender.send(any())).thenReturn(new SendResult("a"))
+				.thenThrow(new ThrottledException("aws", "x", null));
+
+		List<PublishAttempt> attempts = publisher.publishAll(
+				List.of(envelope("pedido-1"), envelope("pedido-1"), envelope("pedido-1")), Duration.ofSeconds(5));
+
+		assertThat(attempts).hasSize(2);
+		assertThat(attempts.get(0).succeeded()).isTrue();
+		assertThat(attempts.get(1).succeeded()).isFalse();
+		verify(sender, times(2)).send(any());
+		verify(sender, never()).sendAll(any());
+	}
+
+	@Test
+	void publishAllComExcecaoDoSendAllIsolaAMensagemRuimSemCulparAPrimeira() {
+		when(sender.sendAll(any())).thenThrow(new IllegalArgumentException("lote inválido"));
+		when(sender.send(any())).thenReturn(new SendResult("a")).thenReturn(new SendResult("b"))
+				.thenThrow(new IllegalArgumentException("entrada 2 inválida"));
+
+		List<PublishAttempt> attempts = publisher.publishAll(
+				List.of(envelope("pedido-1"), envelope("pedido-1"), envelope("pedido-1")), Duration.ofSeconds(5));
+
+		assertThat(attempts).hasSize(3);
+		assertThat(attempts.get(0).succeeded()).isTrue();
+		assertThat(attempts.get(1).succeeded()).isTrue();
+		assertThat(attempts.get(2).permanent()).isTrue();
+	}
+
+	@Test
+	void publishAllComExcecaoTransitoriaDoSendAllNaoQuarentenaAPrimeira() {
+		when(sender.sendAll(any())).thenThrow(new IllegalStateException("sender fechado"));
+		when(sender.send(any())).thenThrow(new IllegalStateException("sender fechado"));
+
+		List<PublishAttempt> attempts = publisher.publishAll(
+				List.of(envelope("pedido-1"), envelope("pedido-1")), Duration.ofSeconds(5));
+
+		assertThat(attempts).hasSize(1);
+		assertThat(attempts.getFirst().permanent()).isFalse();
+	}
+
+	@Test
+	void publishAllValidacaoEmbrulhadaPeloAdapterEhPermanenteComoNoPublish() {
+		when(sender.sendAll(any())).thenReturn(new BatchSendResult(
+				Map.of(0, new SendResult("a")),
+				Map.of(1, new MessagingException("aws", "texto não UTF-8", new IllegalArgumentException("x"), false))));
+
+		List<PublishAttempt> attempts = publisher.publishAll(
+				List.of(envelope("pedido-1"), envelope("pedido-1")), Duration.ofSeconds(5));
+
+		assertThat(attempts.get(1).permanent()).isTrue();
 	}
 
 	private static OutboxEnvelope envelope(String aggregateId) {
