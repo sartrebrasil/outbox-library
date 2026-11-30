@@ -29,11 +29,10 @@ import java.util.List;
  * inclusive {@code retryable = false}: o SDK da AWS marca timeout assim, e permissão ou
  * destino ausente se corrigem na configuração sem perder a mensagem (02 §5.4).
  *
- * <p>{@link #publishAll} usa {@link MessageSender#sendAll}. O broker processa as entradas
- * em separado, então uma falha no meio pode já ter aceitado as seguintes. O resultado traz
- * uma entrada por envelope enviado; o relay só grava o prefixo anterior à primeira falha
- * e a reentrega (o {@code deduplicationId} é o {@code messageId}) cobre o que o broker já
- * aceitou.
+ * <p>{@link #publishAll} usa {@link MessageSender#sendAll} só em destino sem entrega ordenada
+ * ({@code capabilities().orderedDelivery()}). O broker processa as entradas em separado, então uma
+ * falha no meio pode já ter aceitado as seguintes: a deduplicação evita a duplicata mas não
+ * devolve a ordem. Em destino ordenado o lote vai uma mensagem por vez e para na primeira falha.
  */
 public final class MessageSenderPublisher implements MessagePublisher {
 
@@ -55,6 +54,11 @@ public final class MessageSenderPublisher implements MessagePublisher {
 
 	@Override
 	public List<PublishAttempt> publishAll(List<OutboxEnvelope> envelopes, Duration timeout) {
+		// sendAll não é atômico e segue enviando depois de uma falha: num destino ordenado isso põe a mensagem
+		// seguinte no broker antes da que falhou. Aí envia uma a uma e para na primeira falha.
+		if (sender.capabilities().orderedDelivery()) {
+			return MessagePublisher.super.publishAll(envelopes, timeout);
+		}
 		List<OutgoingMessage> built = new ArrayList<>(envelopes.size());
 		PublishAttempt buildFailure = null;
 		for (OutboxEnvelope envelope : envelopes) {
@@ -70,19 +74,18 @@ public final class MessageSenderPublisher implements MessagePublisher {
 			BatchSendResult batch;
 			try {
 				batch = sender.sendAll(built);
-			} catch (MessageTooLargeException | IllegalArgumentException e) {
-				attempts.add(new PublishAttempt(new PermanentPublishException(e.getMessage(), e)));
-				return List.copyOf(attempts);
 			} catch (RuntimeException e) {
-				attempts.add(new PublishAttempt(e));
-				return List.copyOf(attempts);
+				// não dá para culpar a posição 0: reenvia uma a uma, que isola a mensagem ruim (a reentrega é
+				// coberta pelo deduplicationId) e classifica cada erro como publish() faz
+				return MessagePublisher.super.publishAll(envelopes, timeout);
 			}
 			for (int i = 0; i < built.size(); i++) {
 				MessagingException failure = batch.failures().get(i);
 				if (failure == null) {
 					attempts.add(PublishAttempt.ok());
-				} else if (failure instanceof MessageTooLargeException tooLarge) {
-					attempts.add(new PublishAttempt(new PermanentPublishException(tooLarge.getMessage(), tooLarge)));
+				} else if (failure instanceof MessageTooLargeException || failure.getCause() instanceof IllegalArgumentException) {
+					// o adapter embrulha a validação inválida num MessagingException; publish() a trata como permanente
+					attempts.add(new PublishAttempt(new PermanentPublishException(failure.getMessage(), failure)));
 				} else {
 					attempts.add(new PublishAttempt(failure));
 				}

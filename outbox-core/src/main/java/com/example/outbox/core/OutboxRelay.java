@@ -202,30 +202,36 @@ public final class OutboxRelay implements AutoCloseable {
 	 */
 	private int publishChunk(Connection connection, Fluxo fluxo, List<PendingMessage> chunk, List<UUID> publishedIds)
 			throws SQLException {
-		List<OutboxEnvelope> envelopes = new ArrayList<>(chunk.size());
 		List<Span> spans = new ArrayList<>(chunk.size());
-		for (PendingMessage message : chunk) {
-			envelopes.add(toEnvelope(message));
-			spans.add(startPublishSpan(fluxo, message));
-		}
-		Instant start = Instant.now();
-		List<PublishAttempt> attempts;
 		try {
-			attempts = resolvePublisher(fluxo.destination()).publishAll(envelopes, config.publishTimeout());
-		} catch (RuntimeException e) {
-			attempts = List.of(new PublishAttempt(e));
-		}
-		Duration took = Duration.between(start, Instant.now());
-		int accepted = 0;
-		try {
+			List<OutboxEnvelope> envelopes = new ArrayList<>(chunk.size());
+			for (PendingMessage message : chunk) {
+				try {
+					envelopes.add(toEnvelope(message));
+					spans.add(startPublishSpan(fluxo, message));
+				} catch (RuntimeException e) {
+					// mensagem que não vira envelope: nada do lote foi enviado, adia o fluxo (como o laço por mensagem fazia)
+					transientFailure(connection, fluxo, message, Span.getInvalid(), e, publishedIds);
+					return -1;
+				}
+			}
+			Instant start = Instant.now();
+			List<PublishAttempt> attempts;
+			try {
+				attempts = resolvePublisher(fluxo.destination()).publishAll(envelopes, config.publishTimeout());
+			} catch (RuntimeException e) {
+				attempts = List.of(new PublishAttempt(e));
+			}
+			// o histograma é por mensagem: o tempo do lote dividido entre elas, não o do lote inteiro em cada uma
+			Duration took = Duration.between(start, Instant.now()).dividedBy(chunk.size());
+			int accepted = 0;
 			for (int i = 0; i < chunk.size(); i++) {
 				PendingMessage message = chunk.get(i);
 				Span span = spans.get(i);
 				if (i >= attempts.size()) {
-					markPublished(connection, publishedIds);
-					backoff(connection, fluxo, message,
-							new IllegalStateException("publicação interrompida sem resultado"));
-					metrics.retryScheduled(fluxo.destination());
+					metrics.publishDuration(fluxo.destination(), "transient_failure", took);
+					transientFailure(connection, fluxo, message, span,
+							new IllegalStateException("publicação interrompida sem resultado"), publishedIds);
 					return -1;
 				}
 				PublishAttempt attempt = attempts.get(i);
@@ -240,13 +246,8 @@ public final class OutboxRelay implements AutoCloseable {
 						markPublished(connection, publishedIds);
 						quarantine(connection, fluxo, message, e.getMessage());
 					} else {
-						span.setAttribute("outbox.outcome", "transient_failure");
-						span.recordException(failure);
-						metrics.publishFailure(fluxo.destination(), "transient");
 						metrics.publishDuration(fluxo.destination(), "transient_failure", took);
-						metrics.retryScheduled(fluxo.destination());
-						markPublished(connection, publishedIds);
-						backoff(connection, fluxo, message, failure);
+						transientFailure(connection, fluxo, message, span, failure, publishedIds);
 					}
 					return -1;
 				}
@@ -265,6 +266,17 @@ public final class OutboxRelay implements AutoCloseable {
 				span.end();
 			}
 		}
+	}
+
+	/** Falha transitória de uma mensagem do lote: grava o prefixo já aceito e adia o fluxo. */
+	private void transientFailure(Connection connection, Fluxo fluxo, PendingMessage message, Span span,
+			Exception failure, List<UUID> publishedIds) throws SQLException {
+		span.setAttribute("outbox.outcome", "transient_failure");
+		span.recordException(failure);
+		metrics.publishFailure(fluxo.destination(), "transient");
+		metrics.retryScheduled(fluxo.destination());
+		markPublished(connection, publishedIds);
+		backoff(connection, fluxo, message, failure);
 	}
 
 	private Span startPublishSpan(Fluxo fluxo, PendingMessage message) {

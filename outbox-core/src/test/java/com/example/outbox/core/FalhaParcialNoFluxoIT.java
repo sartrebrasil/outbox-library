@@ -92,6 +92,61 @@ class FalhaParcialNoFluxoIT extends AbstractPostgresIT {
 		}
 	}
 
+	@Test
+	void falhaNoMeioDoSegundoLoteMarcaSoOPrefixoMesmoQuandoOBrokerAceitouOsSeguintes() throws Exception {
+		List<OutboxMessage> messages = new ArrayList<>();
+		for (int i = 0; i < 15; i++) {
+			messages.add(enqueue("E" + i));
+		}
+		MessagePublisher publisher = new MessagePublisher() {
+			@Override
+			public void publish(OutboxEnvelope envelope, Duration timeout) {
+			}
+
+			@Override
+			public List<PublishAttempt> publishAll(List<OutboxEnvelope> envelopes, Duration timeout) {
+				return envelopes.stream()
+						.map(e -> e.eventType().equals("E12")
+								? new PublishAttempt(new RuntimeException("falha transitória simulada"))
+								: PublishAttempt.ok())
+						.toList();
+			}
+		};
+
+		runUntil(messages.get(12).messageId(), "attempts", "1", publisher, Duration.ofSeconds(60));
+
+		for (int i = 0; i < 12; i++) {
+			assertThat(column(messages.get(i).messageId(), "status")).isEqualTo("PUBLISHED");
+		}
+		for (int i = 12; i < 15; i++) {
+			assertThat(column(messages.get(i).messageId(), "status")).isEqualTo("PENDING");
+		}
+		assertThat(column(messages.get(13).messageId(), "attempts")).isEqualTo("0");
+	}
+
+	@Test
+	void resultadoMaisCurtoQueOLoteAdiaAPrimeiraSemResultado() throws Exception {
+		OutboxMessage m1 = enqueue("E1");
+		OutboxMessage m2 = enqueue("E2");
+		OutboxMessage m3 = enqueue("E3");
+		MessagePublisher publisher = new MessagePublisher() {
+			@Override
+			public void publish(OutboxEnvelope envelope, Duration timeout) {
+			}
+
+			@Override
+			public List<PublishAttempt> publishAll(List<OutboxEnvelope> envelopes, Duration timeout) {
+				return List.of(PublishAttempt.ok());
+			}
+		};
+
+		runUntil(m2.messageId(), "attempts", "1", publisher, Duration.ofSeconds(60));
+
+		assertThat(column(m1.messageId(), "status")).isEqualTo("PUBLISHED");
+		assertThat(column(m2.messageId(), "status")).isEqualTo("PENDING");
+		assertThat(column(m3.messageId(), "attempts")).isEqualTo("0");
+	}
+
 	private OutboxMessage enqueue(String eventType) throws Exception {
 		OutboxMessage message = OutboxMessage.of("Pedido", "pedido-1", null, eventType, "{}", "pedidos.fifo");
 		try (Connection connection = newConnection()) {
