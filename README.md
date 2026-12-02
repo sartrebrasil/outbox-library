@@ -23,7 +23,7 @@ Requisitos completos: `docs/plan/01-requisitos-outbox-library.md`. Arquitetura e
 |---|---|---|
 | [`outbox-core`](outbox-core/README.md) | Writer, relay, retry, quarentena, purga, métricas, tracing | Não |
 | [`outbox-broker-messaging`](outbox-broker-messaging/README.md) | `MessagePublisher` sobre `MessageSender` da messaging-library (SQS, SNS, RabbitMQ, Pub/Sub, Service Bus, JMS) | Não |
-| [`outbox-broker-kafka`](outbox-broker-kafka/README.md) | `MessagePublisher` para Apache Kafka | Não |
+| [`outbox-broker-kafka`](outbox-broker-kafka/README.md) | `MessagePublisher` para Apache Kafka — **depreciado**, use `outbox-broker-messaging` + `KafkaMessageSender` | Não |
 | [`outbox-spring-boot-starter`](outbox-spring-boot-starter/README.md) | Autoconfiguration, `@ConfigurationProperties`, `HealthIndicator` | Sim |
 
 ## Importando via BOM

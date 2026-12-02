@@ -1,5 +1,19 @@
 # outbox-broker-kafka
 
+> **Depreciado.** Use `MessageSenderPublisher` (`outbox-broker-messaging`) sobre o
+> `KafkaMessageSender` da messaging-library (`messaging-kafka`):
+>
+> ```java
+> Producer<byte[], byte[]> producer = new KafkaProducer<>(properties); // serializers de byte[]
+> MessagePublisher pedidos = new MessageSenderPublisher(
+>         KafkaMessageSender.forTopic(producer, "pedidos", KafkaMessageSender.DEFAULT_MAX_MESSAGE_BYTES));
+> ```
+>
+> Mesmo mapeamento (`aggregateId` vira a key). Mudanças: o `Producer` é `<byte[], byte[]>`; o prazo
+> do ack é o do sender (`withSendTimeout`, padrão 30 s), não o `Duration` do relay; só tamanho
+> excedido é permanente (`InvalidTopic` e `Serialization` viram transitórios); o record ganha
+> headers `content-type` e `deduplicationId` (`messageId`). Este módulo será removido.
+
 `MessagePublisher` para Apache Kafka. Uma instância de `KafkaMessagePublisher` publica em
 **um** tópico; para publicar em vários tópicos, registre uma instância por tópico no mapa
 de publishers passado ao `OutboxRelay`.

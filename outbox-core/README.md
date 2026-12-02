@@ -26,7 +26,7 @@ publica a partir daí.
 ```java
 Map<String, MessagePublisher> publishers = Map.of(
         "pedidos.fifo", new MessageSenderPublisher(new SnsMessageSender(snsClient, topicArn)),
-        "notas.topic", new KafkaMessagePublisher(kafkaProducer, "notas"));
+        "notas.topic", new MessageSenderPublisher(KafkaMessageSender.forTopic(kafkaProducer, "notas", maxBytes)));
 
 OutboxRelay relay = new OutboxRelay(dataSource, config, meterRegistry, publishers);
 relay.start();
