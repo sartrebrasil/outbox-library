@@ -24,7 +24,12 @@ import java.util.concurrent.TimeoutException;
  * O {@link Producer} é responsabilidade da aplicação: bootstrap servers, serializers e os
  * defaults de {@code delivery.timeout.ms}/{@code request.timeout.ms} não são conhecimento
  * deste módulo — ver README para a limitação de aplicar o timeout por chamada.
+ *
+ * @deprecated a messaging-library agora tem {@code KafkaMessageSender}; use
+ *     {@code new MessageSenderPublisher(KafkaMessageSender.forTopic(producer, topic, maxBytes))}
+ *     (módulo {@code outbox-broker-messaging}). O {@code Producer} passa a ser {@code <byte[], byte[]>}.
  */
+@Deprecated(since = "1.0", forRemoval = true)
 public final class KafkaMessagePublisher implements MessagePublisher {
 
 	private final Producer<String, String> producer;
